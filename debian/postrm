@@ -1,0 +1,13 @@
+#!/bin/sh
+# Removes only what this package created. UniFi OS Server and its data are never touched,
+# and scripts the administrator put into pre-update.d stay.
+set -eu
+
+if [ "$1" = purge ]; then
+    rm -rf /var/cache/network-console-updater /var/lib/network-console-updater
+    for directory in /etc/network-console-updater/pre-update.d /etc/network-console-updater; do
+        if [ -d "$directory" ]; then
+            rmdir --ignore-fail-on-non-empty "$directory"
+        fi
+    done
+fi

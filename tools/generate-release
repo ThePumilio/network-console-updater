@@ -1,0 +1,129 @@
+#!/usr/bin/python3 -I
+"""Write the release file for one UniFi OS Server version.
+
+The vendor's update API provides address, size and SHA-256 per architecture.
+The container image tag is only recorded inside the installer, so each
+installer is downloaded once, verified, read and deleted.
+"""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+PLATFORMS = {"amd64": "linux-x64", "arm64": "linux-arm64"}
+API = "https://fw-update.ui.com/api/firmware"
+DOWNLOAD_ADDRESS = re.compile(r"https://fw-download\.ubnt\.com/data/unifi-os-server/[A-Za-z0-9._-]+")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+IMAGE_TAG = re.compile(r"uosserver:([0-9a-f]{12})")
+CURL = ["curl", "--fail", "--silent", "--show-error", "--proto", "=https"]
+
+
+def published_installer(version, platform):
+    major, minor, patch = version.split(".")
+    filters = {
+        "product": "unifi-os-server",
+        "platform": platform,
+        "channel": "release",
+        "version_major": major,
+        "version_minor": minor,
+        "version_patch": patch,
+    }
+    query = "&".join(f"filter=eq~~{name}~~{wanted}" for name, wanted in filters.items())
+    response = subprocess.run(
+        CURL + ["--max-time", "60", f"{API}?{query}"], check=True, capture_output=True
+    )
+    matches = [
+        entry
+        for entry in json.loads(response.stdout)["_embedded"]["firmware"]
+        if entry["version"] == f"v{version}"
+    ]
+    if len(matches) != 1:
+        sys.exit(f"{platform}: expected one entry for {version}, got {len(matches)}")
+    entry = matches[0]
+    installer = {
+        "url": entry["_links"]["data"]["href"],
+        "size": int(entry["file_size"]),
+        "sha256": entry["sha256_checksum"],
+    }
+    if not DOWNLOAD_ADDRESS.fullmatch(installer["url"]) or not SHA256.fullmatch(installer["sha256"]):
+        sys.exit(f"{platform}: unexpected address or checksum in the API response")
+    return installer
+
+
+def verify(path, installer):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while block := stream.read(1 << 20):
+            digest.update(block)
+    if path.stat().st_size != installer["size"] or digest.hexdigest() != installer["sha256"]:
+        sys.exit(f"{path}: size or SHA-256 differs from the API")
+
+
+def image_tag(path):
+    """Read the image tag from manifest.json inside the installer's image archive."""
+    with zipfile.ZipFile(path) as installer, installer.open("image.tar") as image:
+        with tarfile.open(fileobj=image, mode="r|") as archive:
+            for member in archive:
+                if member.name == "manifest.json":
+                    manifest = json.load(archive.extractfile(member))
+                    tags = [IMAGE_TAG.search(tag) for tag in manifest[0]["RepoTags"]]
+                    if len(tags) == 1 and tags[0]:
+                        return tags[0].group(1)
+    sys.exit(f"{path}: no usable image tag found")
+
+
+def described_installer(version, architecture, local_path, rate_limit):
+    installer = published_installer(version, PLATFORMS[architecture])
+    # /var/tmp, because /tmp is often held in memory and an installer is large.
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+        path = local_path
+        if path is None:
+            path = pathlib.Path(directory, "installer")
+            limit = ["--limit-rate", rate_limit] if rate_limit else []
+            subprocess.run(CURL + limit + ["--output", str(path), installer["url"]], check=True)
+        verify(path, installer)
+        installer["image"] = image_tag(path)
+    return installer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("version", help="for example 6.0.27")
+    parser.add_argument("--output", type=pathlib.Path, default=pathlib.Path("release"))
+    parser.add_argument("--limit-rate", help="download rate limit as understood by curl, for example 3M")
+    parser.add_argument(
+        "--installer",
+        action="append",
+        default=[],
+        metavar="ARCHITECTURE=PATH",
+        help="use an already downloaded installer; it is verified like a download",
+    )
+    arguments = parser.parse_args()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", arguments.version):
+        parser.error("the version must have the form X.Y.Z")
+    local_installers = dict(item.split("=", 1) for item in arguments.installer)
+    if unknown := set(local_installers) - set(PLATFORMS):
+        parser.error(f"unknown architecture: {', '.join(unknown)}")
+
+    lines = [f"version={arguments.version}", "package_revision=1"]
+    for architecture in PLATFORMS:
+        local_path = local_installers.get(architecture)
+        installer = described_installer(
+            arguments.version,
+            architecture,
+            pathlib.Path(local_path) if local_path else None,
+            arguments.limit_rate,
+        )
+        lines += [f"{architecture}_{name}={installer[name]}" for name in ("url", "size", "sha256", "image")]
+    arguments.output.write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

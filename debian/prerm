@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = remove ] && systemctl is-active --quiet network-console-update.service; then
+    echo "network-console-updater: the UniFi OS Server installer is still running; remove the package later" >&2
+    exit 1
+fi

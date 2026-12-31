@@ -1,0 +1,32 @@
+# A system with systemd in which a faked UniFi OS Server is "installed".
+ARG BASE
+FROM ${BASE}
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    systemd systemd-sysv dbus podman curl ca-certificates python3 openssl
+RUN useradd --create-home uosserver && mkdir -p /var/lib/uosserver /fake/www
+# The test certificate is trusted by the system, so the package verifies TLS as in production.
+RUN openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=fw-download.ubnt.com \
+    -addext subjectAltName=DNS:fw-download.ubnt.com \
+    -keyout /etc/test-console.key -out /etc/test-console.crt \
+    && cp /etc/test-console.crt /usr/local/share/ca-certificates/test-console.crt \
+    && update-ca-certificates
+COPY fakes/podman fakes/sleep fakes/timeout /usr/local/bin/
+COPY fakes/console.py /usr/local/lib/console.py
+# apt runs maintainer scripts without /usr/local/bin; the fakes live there.
+RUN echo 'DPkg::Path "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";' >/etc/apt/apt.conf.d/99-test-fakes
+RUN chmod 0755 /usr/local/bin/podman /usr/local/bin/sleep /usr/local/bin/timeout \
+    && for service in uosserver uosserver-updater; do \
+         printf '[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' \
+           >/etc/systemd/system/$service.service; \
+       done \
+    && printf '[Service]\nExecStart=/usr/bin/python3 /usr/local/lib/console.py\n[Install]\nWantedBy=multi-user.target\n' \
+       >/etc/systemd/system/test-console.service \
+    && echo 204 >/fake/ping_status \
+    && systemctl enable uosserver uosserver-updater test-console
+# Packages that share an apt run with the updater, sorted before and after it.
+RUN for name in aaa-bystander zzz-bystander; do \
+      mkdir -p /tmp/$name/DEBIAN \
+      && printf 'Package: %s\nVersion: 1\nArchitecture: all\nMaintainer: test\nDescription: test\n' $name >/tmp/$name/DEBIAN/control \
+      && dpkg-deb --root-owner-group --build /tmp/$name /srv/$name.deb; \
+    done
+CMD ["/sbin/init"]

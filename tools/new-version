@@ -1,0 +1,49 @@
+#!/usr/bin/python3 -I
+"""Print the newest UniFi OS Server version if this repository should offer it, else nothing.
+
+That is the case when it is newer than the version in the release file, published for both
+architectures and at least 24 hours old, so that a version withdrawn at once is not offered.
+"""
+
+import datetime
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+API = "https://fw-update.ui.com/api/firmware-latest"
+MINIMUM_AGE = datetime.timedelta(hours=24)
+
+
+def newest(platform):
+    filters = {"product": "unifi-os-server", "platform": platform, "channel": "release"}
+    query = "&".join(f"filter=eq~~{name}~~{wanted}" for name, wanted in filters.items())
+    response = subprocess.run(
+        ["curl", "--fail", "--silent", "--show-error", "--proto", "=https", "--retry", "3",
+         "--max-time", "60", f"{API}?{query}"],
+        check=True,
+        capture_output=True,
+    )
+    entries = json.loads(response.stdout)["_embedded"]["firmware"]
+    if len(entries) != 1 or not re.fullmatch(r"v\d+\.\d+\.\d+", entries[0]["version"]):
+        sys.exit(f"{platform}: unexpected answer from the update service")
+    return entries[0]["version"][1:], datetime.datetime.fromisoformat(entries[0]["created"])
+
+
+def as_numbers(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def main():
+    release = pathlib.Path(__file__).resolve().parent.parent / "release"
+    offered = re.search(r"^version=(.+)$", release.read_text(), re.MULTILINE).group(1)
+    (version, created), (other_version, other_created) = newest("linux-x64"), newest("linux-arm64")
+    age = datetime.datetime.now(datetime.timezone.utc) - max(created, other_created)
+    print(f"offered {offered}, newest {version} (amd64) and {other_version} (arm64), {age} old", file=sys.stderr)
+    if version == other_version and as_numbers(version) > as_numbers(offered) and age >= MINIMUM_AGE:
+        print(version)
+
+
+if __name__ == "__main__":
+    main()

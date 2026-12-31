@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test clock: every wait of the package takes a hundredth of its time.
+exec /usr/bin/sleep "$(awk -v seconds="$1" 'BEGIN { print seconds / 100 }')"

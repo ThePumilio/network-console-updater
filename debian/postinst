@@ -1,0 +1,9 @@
+#!/bin/sh
+# The update runs as a trigger: dpkg processes it after all other packages are configured,
+# so a failed update never leaves them unconfigured.
+set -eu
+
+case $1 in
+    configure) dpkg-trigger --no-await network-console-updater ;;
+    triggered) /usr/lib/network-console-updater/update ;;
+esac

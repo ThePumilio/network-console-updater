@@ -1,0 +1,34 @@
+#!/bin/sh
+# Stands in for the vendor's installer. /fake/installer_mode selects how the run ends.
+echo "$*" >>/fake/installer_starts
+
+report() {
+    sed -i "s/^$1=.*/$1=$2/" /var/lib/uosserver/server.conf
+}
+replace_console() {
+    report APP_VERSION @VERSION@
+    report CONTAINER_VERSION @IMAGE@
+    echo @IMAGE@ >/fake/running_image
+}
+
+case $(cat /fake/installer_mode) in
+    success) replace_console ;;
+    error) exit 1 ;;
+    dead-console)
+        replace_console
+        echo 502 >/fake/ping_status
+        ;;
+    old-container)
+        report APP_VERSION @VERSION@
+        report CONTAINER_VERSION @IMAGE@
+        ;;
+    no-container)
+        report APP_VERSION @VERSION@
+        report CONTAINER_VERSION @IMAGE@
+        echo >/fake/running_image
+        ;;
+    blocked)
+        while [ ! -e /fake/installer_may_finish ]; do /usr/bin/sleep 0.2; done
+        replace_console
+        ;;
+esac

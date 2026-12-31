@@ -1,0 +1,404 @@
+#!/bin/sh
+# Updates an existing UniFi OS Server installation to the version named in the release file.
+# Usage: update [--repair] | update check
+set -eu
+
+release_file=/usr/share/network-console-updater/release
+hooks_directory=/etc/network-console-updater/pre-update.d
+cache_directory=/var/cache/network-console-updater
+installer=$cache_directory/installer
+state_directory=/var/lib/network-console-updater
+marker=$state_directory/update-started
+server_conf=/var/lib/uosserver/server.conf
+unit=network-console-update
+lock_file=/run/network-console-updater.lock
+ticker_pid=
+hooks_pid=
+
+say() { echo "network-console-updater: $*"; }
+fail() {
+    say "ERROR: $*" >&2
+    exit 1
+}
+
+release_value() {
+    sed -n "s/^$1=//p" "$release_file"
+}
+
+load_release() {
+    architecture=$(dpkg --print-architecture)
+    case $architecture in
+        amd64 | arm64) ;;
+        *) fail "unsupported architecture $architecture" ;;
+    esac
+    version=$(release_value version)
+    url=$(release_value "${architecture}_url")
+    size=$(release_value "${architecture}_size")
+    sha256=$(release_value "${architecture}_sha256")
+    expected_image=$(release_value "${architecture}_image")
+}
+
+conf_value() {
+    [ -r "$server_conf" ] || return 0
+    sed -n "s/^$1=//p" "$server_conf" | tail -n 1 | tr -d "\"'\r "
+}
+
+installed_version() {
+    conf_value APP_VERSION | sed 's/^v//'
+}
+
+running_image() {
+    user_id=$(id -u uosserver 2>/dev/null) || return 0
+    # A clean environment, so that variables of the caller cannot point podman elsewhere.
+    # The user may not be able to read the current directory, which podman rejects.
+    # File descriptor 9 is the lock; a process that podman leaves behind must not hold it.
+    (cd / && timeout --kill-after=10 120 env -i PATH="$PATH" runuser -u uosserver -- \
+        env XDG_RUNTIME_DIR="/run/user/$user_id" podman ps --format '{{.Image}}' </dev/null 9>&-) |
+        sed -n 's/^.*uosserver://p'
+}
+
+# Compares the running container with the recorded versions. Prints what does not fit together.
+image_problem() {
+    installed=$(installed_version)
+    recorded=$(conf_value CONTAINER_VERSION)
+    running=$(running_image)
+    if [ -z "$running" ] || [ "$running" != "$recorded" ]; then
+        echo "the running container image (${running:-none}) differs from CONTAINER_VERSION (${recorded:-unset})"
+    elif [ "$installed" = "$version" ] && [ "$recorded" != "$expected_image" ]; then
+        echo "version $installed is reported, but the container image is $recorded instead of $expected_image"
+    fi
+}
+
+# Asks the console on the loopback address, never through a proxy.
+# It uses a self-signed certificate.
+ask_console() {
+    port=$(conf_value WEB_PORT)
+    path=$1
+    shift
+    curl --silent --insecure --noproxy '*' --max-time 10 "$@" "https://127.0.0.1:${port:-11443}$path"
+}
+
+# Prints the first reason why the console is not healthy, nothing if it is healthy.
+health_problem() {
+    if [ -z "$(installed_version)" ]; then
+        echo "no UniFi OS Server installation found"
+        return
+    fi
+    for service in uosserver uosserver-updater; do
+        if ! systemctl is-active --quiet "$service.service"; then
+            echo "service $service is not active"
+            return
+        fi
+    done
+    problem_with_image=$(image_problem)
+    if [ -n "$problem_with_image" ]; then
+        echo "$problem_with_image"
+        return
+    fi
+    status=$(ask_console /api/ping --output /dev/null --write-out '%{http_code}') || true
+    if [ "$status" != 204 ]; then
+        echo "the console does not answer the ping (HTTP status $status)"
+        return
+    fi
+    if ! ask_console /api/system | grep -q UOSSERVER; then
+        echo "the console does not identify itself as UniFi OS Server"
+    fi
+}
+
+# The console needs a while after a reboot, so it gets about five minutes before it is judged.
+wait_for_console() {
+    [ -n "$(installed_version)" ] || return 0
+    probes_left=15
+    while problem=$(health_problem) && [ -n "$problem" ] && [ "$probes_left" -gt 1 ]; do
+        say "waiting for the console: $problem"
+        sleep 20
+        probes_left=$((probes_left - 1))
+    done
+}
+
+# Like health_problem, but an older version than the packaged one is a problem too.
+target_problem() {
+    installed=$(installed_version)
+    if [ -n "$installed" ] && dpkg --compare-versions "$installed" lt "$version"; then
+        echo "UniFi OS Server $installed is older than $version"
+    else
+        health_problem
+    fi
+}
+
+# Succeeds after three good probes in a row, 20 seconds apart, within the given number of probes.
+# Leaves the last reason for a failure in $problem.
+wait_until_current() {
+    probes_left=$1
+    passes=0
+    while :; do
+        problem=$(target_problem)
+        if [ -z "$problem" ]; then
+            passes=$((passes + 1))
+            [ "$passes" -lt 3 ] || return 0
+        else
+            passes=0
+        fi
+        probes_left=$((probes_left - 1))
+        [ "$probes_left" -ge $((3 - passes)) ] || return 1
+        say "checking the console: ${problem:-healthy, $passes of 3 probes}"
+        sleep 20
+    done
+}
+
+stop_ticker() {
+    [ -z "$ticker_pid" ] || kill "$ticker_pid" 2>/dev/null || true
+    ticker_pid=
+}
+
+# Prints a line every 30 seconds while a silent command runs.
+start_ticker() {
+    (while sleep 30 >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do say "still $1"; done) 9>&- &
+    ticker_pid=$!
+}
+
+unit_is_running() {
+    state=$(systemctl is-active "$unit.service") || true
+    [ "$state" = active ] || [ "$state" = activating ] || [ "$state" = deactivating ]
+}
+
+# Gives up after 30 minutes, but never stops the installer: that would leave it half done.
+wait_for_installer() {
+    polls=0
+    while unit_is_running; do
+        [ "$polls" -lt 180 ] ||
+            fail "the installer is still running after 30 minutes and was not stopped. Do not reboot. Once 'systemctl is-active $unit' no longer reports 'active', run: dpkg --configure -a"
+        sleep 10
+        polls=$((polls + 1))
+        [ $((polls % 3)) -ne 0 ] || say "the installer is still running"
+    done
+    if [ "$(systemctl is-active "$unit.service" || true)" = failed ]; then
+        say "the installer exited with status $(systemctl show "$unit.service" --property=ExecMainStatus --value)"
+    fi
+}
+
+marker_value() {
+    sed -n "s/^$1=//p" "$marker"
+}
+
+# Empty if there is no marker or it names no target.
+marker_target() {
+    [ ! -e "$marker" ] || marker_value target
+}
+
+finish_successfully() {
+    rm -f "$marker" "$installer"
+    say "UniFi OS Server $(installed_version) is installed and running"
+}
+
+verify_update() {
+    wait_until_current 30 && return
+    version_before=unknown
+    [ ! -e "$marker" ] || version_before=$(marker_value before)
+    say "Version before: $version_before. Version reported now: $(installed_version)." >&2
+    say "Installer log: journalctl -u $unit, /var/lib/uosserver/logs/installer.log" >&2
+    say "The installer has no way back. If the console stays broken, restore your backup." >&2
+    say "To allow a new attempt delete $marker; if the update was left half finished, run: $0 --repair" >&2
+    fail "the update was NOT successful: $problem"
+}
+
+unifi_installer_is_running() {
+    # UniFi's own updater runs its downloaded installer under this name.
+    grep -qaE '(^|/)next-uos-installer' /proc/[0-9]*/cmdline 2>/dev/null
+}
+
+require_hooks() {
+    # run-parts skips names with a dot, so list what would really run.
+    [ -n "$(run-parts --test "$hooks_directory")" ] ||
+        fail "no executable script in $hooks_directory (names must not contain a dot); nothing was changed"
+}
+
+free_bytes() {
+    df --output=avail --block-size=1 "$1" | tail -n 1 | tr -d ' '
+}
+
+require_free_space() {
+    gibibyte=1073741824
+    mkdir -p "$cache_directory"
+    needed_for_console=$((3 * gibibyte))
+    if [ "$(stat -c %d "$cache_directory")" = "$(stat -c %d /home/uosserver)" ]; then
+        needed_for_console=$((needed_for_console + size))
+    else
+        [ "$(free_bytes "$cache_directory")" -ge "$size" ] ||
+            fail "not enough free space in $cache_directory; nothing was changed"
+    fi
+    [ "$(free_bytes /home/uosserver)" -ge "$needed_for_console" ] ||
+        fail "not enough free space in /home/uosserver, $needed_for_console bytes are needed; nothing was changed"
+    [ "$(free_bytes /tmp)" -ge "$gibibyte" ] || [ "$(free_bytes /var/tmp)" -ge "$gibibyte" ] ||
+        fail "not enough free space in /tmp or /var/tmp; nothing was changed"
+}
+
+installer_is_genuine() {
+    [ -f "$installer" ] && [ "$(stat -c %s "$installer")" = "$size" ] &&
+        echo "$sha256  $installer" | sha256sum --check --status
+}
+
+download_installer() {
+    if ! installer_is_genuine; then
+        case $url in
+            https://fw-download.ubnt.com/*) ;;
+            *) fail "unexpected download address $url" ;;
+        esac
+        say "downloading $url"
+        start_ticker downloading
+        # No --location: a redirect would leave the vendor's download host.
+        curl --fail --silent --show-error --proto '=https' --connect-timeout 30 --max-time 1800 \
+            --output "$installer" "$url" || {
+            rm -f "$installer"
+            fail "the download failed; nothing was changed"
+        }
+        stop_ticker
+        installer_is_genuine || {
+            rm -f "$installer"
+            fail "size or SHA-256 of the download is wrong; nothing was changed"
+        }
+    fi
+    chmod 0700 "$installer"
+}
+
+run_hooks() {
+    start_ticker "running the pre-update scripts"
+    # In the background, so that a signal to this script reaches the trap, which ends them.
+    INSTALLED_VERSION=$(installed_version) TARGET_VERSION=$version \
+        timeout --kill-after=30 1800 run-parts --exit-on-error "$hooks_directory" </dev/null 9>&- &
+    hooks_pid=$!
+    hooks_status=0
+    wait "$hooks_pid" || hooks_status=$?
+    hooks_pid=
+    [ "$hooks_status" != 124 ] || fail "the pre-update scripts timed out after 30 minutes; nothing was changed"
+    [ "$hooks_status" = 0 ] || fail "a pre-update script failed; nothing was changed"
+    stop_ticker
+}
+
+# Runs the installer in its own unit, so that it survives an interrupted apt run.
+# The fixed unit name prevents a second installer.
+run_installer() {
+    mkdir -p "$state_directory"
+    printf 'before=%s\ntarget=%s\nimage=%s\n' "$(installed_version)" "$version" "$expected_image" >"$marker"
+    # The marker has to survive a power loss during the update.
+    sync "$marker" "$state_directory"
+    systemctl reset-failed "$unit.service" 2>/dev/null || true
+    say "starting the installer; the console will be unavailable for a few minutes"
+    systemd-run --quiet --unit="$unit" "$installer" --non-interactive "$@" 9>&- || {
+        rm -f "$marker"
+        fail "the installer could not be started"
+    }
+    wait_for_installer
+}
+
+# True if a container runs that is not the one of the packaged version.
+half_finished() {
+    running=$(running_image)
+    [ -n "$running" ] && [ "$running" != "$expected_image" ]
+}
+
+# Refuses every situation in which the installer must not be started.
+require_updatable() {
+    repair=$1
+    ! unifi_installer_is_running || fail "UniFi's own installer is running; try again later"
+    installed=$(installed_version)
+    [ -n "$installed" ] || fail "no UniFi OS Server installation found"
+    if dpkg --compare-versions "$installed" gt "$version"; then
+        fail "UniFi OS Server $installed is newer than this package ($version) but not healthy: $(health_problem). This package never downgrades; nothing was changed."
+    fi
+    [ "$repair" != yes ] || return 0
+    if [ "$installed" = "$version" ]; then
+        [ ! -e "$marker" ] ||
+            fail "an earlier update did not succeed: $(health_problem). Make sure your backup is good, then run: $0 --repair"
+        ! half_finished ||
+            fail "version $installed is reported, but: $(health_problem). The update was left half finished. Make sure your backup is good, then run: $0 --repair"
+        fail "version $installed is installed, but the console is not healthy: $(health_problem). Nothing was changed; fix the console, then run: dpkg --configure -a"
+    fi
+    [ ! -e "$marker" ] ||
+        fail "an earlier update did not succeed. Check the console, then delete $marker to allow a new attempt, or run: $0 --repair"
+    problem=$(health_problem)
+    [ -z "$problem" ] ||
+        fail "the console is not healthy before the update: $problem. Nothing was changed; fix the console, then run: dpkg --configure -a"
+}
+
+# From here on, the console is judged against the version the earlier run was started for.
+judge_by_marker() {
+    [ -n "$(marker_target)" ] || return 0
+    version=$(marker_target)
+    expected_image=$(marker_value image)
+}
+
+# An earlier run may have ended before its installer did. The package may have been upgraded
+# since, so that result counts for the version it was started for.
+settle_earlier_update() {
+    if unit_is_running; then
+        say "an installer that was started earlier is still running"
+        wait_for_installer
+        judge_by_marker
+        verify_update
+        finish_successfully
+    elif [ -n "$(marker_target)" ] && [ "$(marker_target)" != "$version" ]; then
+        judge_by_marker
+        wait_for_console
+        ! wait_until_current 3 || finish_successfully
+    fi
+    load_release
+}
+
+update() {
+    repair=$1
+    [ -d /run/systemd/system ] || fail "systemd is required"
+    exec 9>"$lock_file"
+    flock --nonblock 9 || fail "another update run is already in progress"
+    settle_earlier_update
+    wait_for_console
+    # Three probes are only worth their time if the first one can pass.
+    if [ -z "$(target_problem)" ] && wait_until_current 3; then
+        finish_successfully
+        return
+    fi
+    require_updatable "$repair"
+    require_hooks
+    require_free_space
+    download_installer
+    version_before=$(installed_version)
+    run_hooks
+    # Download and scripts take a while, and UniFi's own updater is not locked out.
+    [ "$(installed_version)" = "$version_before" ] ||
+        fail "UniFi OS Server changed from $version_before to $(installed_version) while preparing; the installer was not started. Run: dpkg --configure -a"
+    # A backup script may have restarted the console.
+    [ "$repair" = yes ] || wait_for_console
+    require_updatable "$repair"
+    if [ "$repair" = yes ]; then
+        run_installer --force-install
+    else
+        run_installer
+    fi
+    verify_update
+    finish_successfully
+}
+
+check() {
+    wait_until_current 3 || fail "$problem"
+    say "UniFi OS Server $(installed_version) is installed and running"
+}
+
+cleanup() {
+    stop_ticker
+    [ -z "$hooks_pid" ] || kill "$hooks_pid" 2>/dev/null || true
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+[ "$(id -u)" = 0 ] || fail "must run as root"
+load_release
+case "$*" in
+    '') update no ;;
+    --repair) update yes ;;
+    check) check ;;
+    *)
+        echo "usage: $0 [--repair] | $0 check" >&2
+        exit 2
+        ;;
+esac

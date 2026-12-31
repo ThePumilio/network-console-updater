@@ -1,0 +1,14 @@
+Package: network-console-updater
+Version: @VERSION@
+Architecture: all
+Maintainer: ThePumilio <51112773+ThePumilio@users.noreply.github.com>
+Depends: podman, curl, ca-certificates, systemd
+Section: admin
+Homepage: https://github.com/ThePumilio/network-console-updater
+Priority: optional
+Description: unofficial apt-driven updater for UniFi OS Server
+ Updates an existing installation of UniFi OS Server as part of the normal
+ apt upgrade. The installer is downloaded directly from the vendor and checked
+ against a fixed size and SHA-256.
+ .
+ This is not a product of Ubiquiti and is not affiliated with Ubiquiti.

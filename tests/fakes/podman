@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stands in for podman: like the real one it shows a container only to the user who owns it.
+[ "$1" = ps ] || exit 1
+[ ! -e /fake/podman_hangs ] || exec /usr/bin/sleep 600
+if [ -e /fake/podman_leaves_a_process ]; then
+    /usr/bin/sleep 60 >/dev/null 2>&1 &
+    echo $! >>/tmp/left_behind
+fi
+if [ "$HOME" != /home/uosserver ] || [ -n "${CONTAINER_HOST:-}" ]; then
+    echo "podman got the caller's environment" >&2
+    exit 1
+fi
+[ "$(id -un)" = uosserver ] || exit 0
+sed 's|^|localhost/uosserver:|' /fake/running_image

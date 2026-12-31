@@ -1,0 +1,64 @@
+#!/bin/sh
+# Builds the signed apt repository for one package. Needs apt-utils, dpkg-dev and gpg with the
+# private half of the signing key.
+# Usage: build-repository PACKAGE PUBLIC_KEY ADDRESS OUTPUT_DIRECTORY
+set -eu
+
+package=$1
+public_key=$2
+address=$3
+output=$4
+name=network-console-updater
+suite=stable
+
+primary=$(gpg --batch --show-keys --with-colons "$public_key" | awk -F: '$1 == "fpr" { print $10; exit }')
+
+mkdir -p "$output/pool/main"
+cp "$package" "$output/pool/main/"
+cd "$output"
+for architecture in amd64 arm64; do
+    index=dists/$suite/main/binary-$architecture
+    mkdir -p "$index"
+    apt-ftparchive --arch $architecture packages pool >"$index/Packages"
+    [ "$(grep -c '^Package: ' "$index/Packages")" = 1 ] || {
+        echo "build-repository: $index does not list exactly one package" >&2
+        exit 1
+    }
+    gzip -9nk "$index/Packages"
+done
+
+apt-ftparchive -o APT::FTPArchive::Release::Origin=$name -o APT::FTPArchive::Release::Label=$name \
+    -o APT::FTPArchive::Release::Suite=$suite -o APT::FTPArchive::Release::Codename=$suite \
+    -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+    -o APT::FTPArchive::Release::Components=main release dists/$suite >../release.$$
+mv ../release.$$ dists/$suite/Release
+gpg --batch --local-user "$primary" --clearsign --output dists/$suite/InRelease dists/$suite/Release
+gpg --batch --local-user "$primary" --armor --detach-sign --output dists/$suite/Release.gpg dists/$suite/Release
+
+# The key block goes into the file with a leading space and " ." for its empty line.
+{
+    cat <<SOURCE
+# https://github.com/ThePumilio/$name, signing key $primary
+Types: deb
+URIs: $address
+Suites: $suite
+Components: main
+Signed-By:
+SOURCE
+    gpg --batch --show-keys "$OLDPWD/$public_key" >/dev/null
+    sed -e 's/^$/./' -e 's/^/ /' "$OLDPWD/$public_key"
+} >$name.sources
+
+version=$(dpkg-deb --field "pool/main/${package##*/}" Version)
+cat >index.html <<PAGE
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>$name</title></head>
+<body>
+<h1>$name</h1>
+<p>apt repository, current version $version. Unofficial, not affiliated with Ubiquiti.</p>
+<p><a href="$name.sources">Source file for apt</a>, signing key $primary</p>
+<p><a href="https://github.com/ThePumilio/$name#readme">Instructions and source code</a></p>
+</body>
+</html>
+PAGE

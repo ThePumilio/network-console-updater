@@ -1,0 +1,10 @@
+#!/bin/sh
+# Test clock: every time limit of the package takes a hundredth of its time.
+# The package calls: timeout --kill-after=SECONDS SECONDS COMMAND...
+scaled() {
+    awk -v seconds="$1" 'BEGIN { print seconds / 100 }'
+}
+kill_after=$(scaled "${1#--kill-after=}")
+limit=$(scaled "$2")
+shift 2
+exec /usr/bin/timeout --kill-after="$kill_after" "$limit" "$@"

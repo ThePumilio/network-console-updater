@@ -1,0 +1,48 @@
+name: new version
+
+# Writes the release file for a new UniFi OS Server version and starts the build. Also repeats a
+# failed build, and then fails itself, because GitHub reports only a failed schedule to a person.
+# A workflow of its own, because GitHub disables a workflow with a schedule after 60 days without
+# a commit.
+on:
+  schedule:
+    - cron: '23 1,7,13,19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: new-version
+
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: write the release file for a new version
+        run: |
+          version=$(tools/new-version)
+          [ -n "$version" ] || exit 0
+          tools/generate-release "$version"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "feat(release): offer UniFi OS Server $version" release
+          git push
+      # A push with this token starts no workflow, a direct start does.
+      - name: build this commit unless that is done
+        run: |
+          build=$(gh run list --workflow build.yml --commit "$(git rev-parse HEAD)" --limit 1 \
+              --json status,conclusion \
+              --jq '.[0] | if . == null then "none" elif .status != "completed" then "running" else .conclusion end')
+          echo "last build of this commit: $build"
+          case $build in
+              success | running) exit 0 ;;
+          esac
+          gh workflow run build.yml --ref main
+          [ "$build" = none ]

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Attaches the package to the GitHub release of its version. If that release exists, a package with
+# the same content is replaced by the released file, so that one version always means one file. A
+# different content needs a new package revision. An older package than the newest released one is
+# refused, because the repository would go back to it.
+# Usage: release-package PACKAGE   (GH_TOKEN, GH_REPO and GITHUB_SHA as in a workflow)
+set -eu
+
+package=$1
+version=$(dpkg-deb --field "$package" Version)
+tag=v$version
+fail() {
+    echo "release-package: $*" >&2
+    exit 1
+}
+
+is_released=
+for released_tag in $(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft | not) | .tag_name'); do
+    [ "$released_tag" != "$tag" ] || is_released=yes
+    dpkg --compare-versions "${released_tag#v}" le "$version" || fail "$released_tag is released already"
+done
+
+if [ -z "$is_released" ]; then
+    gh release create "$tag" "$package" --target "$GITHUB_SHA" --title "$version" \
+        --notes "Updates UniFi OS Server to ${version%-*}."
+    exit
+fi
+
+# Files, and separately their names, owners and modes. The packed file itself may differ with the
+# version of the compressor.
+describe() { # PACKAGE DIRECTORY
+    dpkg-deb --raw-extract "$1" "$2"
+    dpkg-deb --contents "$1" >"$2/contents"
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+gh release download "$tag" --pattern '*.deb' --dir "$work"
+describe "$package" "$work/built"
+describe "$work/${package##*/}" "$work/released"
+diff -r "$work/built" "$work/released" ||
+    fail "$version is already released with other content, raise package_revision"
+cp "$work/${package##*/}" "$package"

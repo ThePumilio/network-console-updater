@@ -1,0 +1,135 @@
+name: build
+
+# Every run builds and tests. Runs on main also publish the package as a GitHub release and in the
+# apt repository on GitHub Pages, then read it back from there.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 10
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates shellcheck python3
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: shellcheck build.sh src/update debian/p* tests/*.sh tests/fakes/installer tests/fakes/podman tests/fakes/sleep tests/fakes/timeout tools/build-repository tools/release-package
+      - run: ./build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    name: test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: tests/run.sh
+
+  # The publishing steps with a throwaway key, before anything is published.
+  test-repository:
+    needs: build
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.system }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ['debian:trixie', 'ubuntu:24.04']
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends apt-utils gpg gpg-agent python3
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - run: |
+          gpg --batch --passphrase '' --quick-generate-key 'dry run' ed25519 sign 1d
+          gpg --batch --armor --export >throwaway.asc
+          tools/build-repository dist/*.deb throwaway.asc http://127.0.0.1:8080 site
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory site &
+          sh tests/repository.sh http://127.0.0.1:8080 dist/*.deb
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build, test, test-repository]
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 15
+    concurrency: publish
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates gh apt-utils gpg gpg-agent
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - name: create the GitHub release, or take the package from the existing one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: tools/release-package dist/*.deb
+      - name: import the signing key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+      - run: tools/build-repository dist/*.deb signing-key.asc https://thepumilio.github.io/network-console-updater site
+      - uses: actions/upload-artifact@v7
+        with:
+          name: published-package
+          path: dist/
+          overwrite: true
+      # One name per attempt, because a repeated run keeps the artifacts of the earlier attempt.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.system }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ['debian:trixie', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: published-package
+          path: dist
+      - run: sh tests/repository.sh https://thepumilio.github.io/network-console-updater dist/*.deb
