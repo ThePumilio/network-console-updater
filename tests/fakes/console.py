@@ -6,6 +6,7 @@ import pathlib
 import select
 import socket
 import ssl
+import subprocess
 import threading
 
 STATE = pathlib.Path("/fake")
@@ -29,6 +30,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             with open(STATE / "requests", "a") as log:
                 log.write(self.path + "\n")
+            if (STATE / "during_download").exists():
+                subprocess.run(["bash", STATE / "during_download"], check=True)
             download = STATE / "www" / pathlib.Path(self.path).name
             if download.is_file():
                 self.answer(200, download.read_bytes())

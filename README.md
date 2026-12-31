@@ -6,29 +6,18 @@ contains nothing from the vendor: it downloads the installer directly from the v
 and checks it against a fixed size and SHA-256. The vendor's terms apply. UniFi is a trademark of
 Ubiquiti Inc.
 
-An update cannot be undone with this package. Make a backup first.
+An update cannot be undone with this package, and it makes no backup. Back up the machine yourself,
+for example with a nightly snapshot before the time of your system updates.
 
 ## Set up a server
 
-1. Provide at least one script that backs up your console. The package runs it before every
-   update and stops if it fails.
-
-       mkdir -p /etc/network-console-updater/pre-update.d
-       $EDITOR /etc/network-console-updater/pre-update.d/backup
-       chmod 755 /etc/network-console-updater/pre-update.d/backup
-
-   The scripts are run by `run-parts`: they must be executable and their names must not contain a
-   dot (`backup`, not `backup.sh`). They get `INSTALLED_VERSION` and `TARGET_VERSION`, have no
-   input, and are stopped after 30 minutes. If you want no backup, make that decision visible
-   with a script that only says `exit 0`.
-
-2. Add the apt repository. The file contains the address and the signing key.
+1. Add the apt repository. The file contains the address and the signing key.
 
        curl -fsSL -o /etc/apt/sources.list.d/network-console-updater.sources \
            https://thepumilio.github.io/network-console-updater/network-console-updater.sources
        apt update
 
-3. Install the package. **This is already the update:** if UniFi OS Server is older than the
+2. Install the package. **This is already the update:** if UniFi OS Server is older than the
    package version, it is updated now.
 
        apt install network-console-updater
@@ -51,8 +40,6 @@ when it has been out for at least 24 hours, has the same version number for both
 and passes the automated tests. Those tests use stand-ins for the installer, the console and
 podman. **Nobody tries a new version on a real console before it is published here.**
 
-GitHub pauses this check when the repository has had no commit for 60 days.
-
 The repository offers only the newest version. Every package also stays attached to its
 [GitHub release](https://github.com/ThePumilio/network-console-updater/releases).
 
@@ -74,9 +61,9 @@ five minutes before it judges it.
    - *nothing was changed*: remove the cause, then run `dpkg --configure -a`.
    - *the update was NOT successful* and the console works: delete
      `/var/lib/network-console-updater/update-started`, then run `dpkg --configure -a`.
-   - *an earlier update did not succeed* or *left half finished*: check your backup, then run
-     `/usr/lib/network-console-updater/update --repair` (it runs the pre-update scripts and
-     installs the packaged version again), followed by `dpkg --configure -a`.
+   - *an earlier update did not succeed* or *left half finished*: run
+     `/usr/lib/network-console-updater/update --repair` (it installs the packaged version again),
+     followed by `dpkg --configure -a`.
    - *the installer is still running*: do not reboot. It is never stopped. When
      `systemctl is-active network-console-update` no longer says `active`, run
      `dpkg --configure -a`.

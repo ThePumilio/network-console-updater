@@ -2,8 +2,6 @@ name: new version
 
 # Writes the release file for a new UniFi OS Server version and starts the build. Also repeats a
 # failed build, and then fails itself, because GitHub reports only a failed schedule to a person.
-# A workflow of its own, because GitHub disables a workflow with a schedule after 60 days without
-# a commit.
 on:
   schedule:
     - cron: '23 1,7,13,19 * * *'
@@ -22,6 +20,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # GitHub disables a schedule after 60 days without a commit. Enabling it again starts that
+      # time anew, so the check goes on when the vendor publishes nothing for a while.
+      - run: gh workflow enable new-version.yml --repo "$GITHUB_REPOSITORY"
       - uses: actions/checkout@v7
         with:
           ref: main

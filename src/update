@@ -4,7 +4,6 @@
 set -eu
 
 release_file=/usr/share/network-console-updater/release
-hooks_directory=/etc/network-console-updater/pre-update.d
 cache_directory=/var/cache/network-console-updater
 installer=$cache_directory/installer
 state_directory=/var/lib/network-console-updater
@@ -13,7 +12,6 @@ server_conf=/var/lib/uosserver/server.conf
 unit=network-console-update
 lock_file=/run/network-console-updater.lock
 ticker_pid=
-hooks_pid=
 
 say() { echo "network-console-updater: $*"; }
 fail() {
@@ -197,7 +195,7 @@ verify_update() {
     [ ! -e "$marker" ] || version_before=$(marker_value before)
     say "Version before: $version_before. Version reported now: $(installed_version)." >&2
     say "Installer log: journalctl -u $unit, /var/lib/uosserver/logs/installer.log" >&2
-    say "The installer has no way back. If the console stays broken, restore your backup." >&2
+    say "This package cannot undo an update. If the console stays broken, restore a backup of the machine." >&2
     say "To allow a new attempt delete $marker; if the update was left half finished, run: $0 --repair" >&2
     fail "the update was NOT successful: $problem"
 }
@@ -205,12 +203,6 @@ verify_update() {
 unifi_installer_is_running() {
     # UniFi's own updater runs its downloaded installer under this name.
     grep -qaE '(^|/)next-uos-installer' /proc/[0-9]*/cmdline 2>/dev/null
-}
-
-require_hooks() {
-    # run-parts skips names with a dot, so list what would really run.
-    [ -n "$(run-parts --test "$hooks_directory")" ] ||
-        fail "no executable script in $hooks_directory (names must not contain a dot); nothing was changed"
 }
 
 free_bytes() {
@@ -261,20 +253,6 @@ download_installer() {
     chmod 0700 "$installer"
 }
 
-run_hooks() {
-    start_ticker "running the pre-update scripts"
-    # In the background, so that a signal to this script reaches the trap, which ends them.
-    INSTALLED_VERSION=$(installed_version) TARGET_VERSION=$version \
-        timeout --kill-after=30 1800 run-parts --exit-on-error "$hooks_directory" </dev/null 9>&- &
-    hooks_pid=$!
-    hooks_status=0
-    wait "$hooks_pid" || hooks_status=$?
-    hooks_pid=
-    [ "$hooks_status" != 124 ] || fail "the pre-update scripts timed out after 30 minutes; nothing was changed"
-    [ "$hooks_status" = 0 ] || fail "a pre-update script failed; nothing was changed"
-    stop_ticker
-}
-
 # Runs the installer in its own unit, so that it survives an interrupted apt run.
 # The fixed unit name prevents a second installer.
 run_installer() {
@@ -309,9 +287,9 @@ require_updatable() {
     [ "$repair" != yes ] || return 0
     if [ "$installed" = "$version" ]; then
         [ ! -e "$marker" ] ||
-            fail "an earlier update did not succeed: $(health_problem). Make sure your backup is good, then run: $0 --repair"
+            fail "an earlier update did not succeed: $(health_problem). Run: $0 --repair"
         ! half_finished ||
-            fail "version $installed is reported, but: $(health_problem). The update was left half finished. Make sure your backup is good, then run: $0 --repair"
+            fail "version $installed is reported, but: $(health_problem). The update was left half finished. Run: $0 --repair"
         fail "version $installed is installed, but the console is not healthy: $(health_problem). Nothing was changed; fix the console, then run: dpkg --configure -a"
     fi
     [ ! -e "$marker" ] ||
@@ -358,16 +336,12 @@ update() {
         return
     fi
     require_updatable "$repair"
-    require_hooks
     require_free_space
-    download_installer
     version_before=$(installed_version)
-    run_hooks
-    # Download and scripts take a while, and UniFi's own updater is not locked out.
+    download_installer
+    # The download takes a while, and UniFi's own updater is not locked out.
     [ "$(installed_version)" = "$version_before" ] ||
         fail "UniFi OS Server changed from $version_before to $(installed_version) while preparing; the installer was not started. Run: dpkg --configure -a"
-    # A backup script may have restarted the console.
-    [ "$repair" = yes ] || wait_for_console
     require_updatable "$repair"
     if [ "$repair" = yes ]; then
         run_installer --force-install
@@ -383,12 +357,7 @@ check() {
     say "UniFi OS Server $(installed_version) is installed and running"
 }
 
-cleanup() {
-    stop_ticker
-    [ -z "$hooks_pid" ] || kill "$hooks_pid" 2>/dev/null || true
-}
-
-trap cleanup EXIT
+trap stop_ticker EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 [ "$(id -u)" = 0 ] || fail "must run as root"

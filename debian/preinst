@@ -2,8 +2,6 @@
 # Refuses a first installation that could not work, before dpkg changes anything.
 set -eu
 
-hooks_directory=/etc/network-console-updater/pre-update.d
-
 fail() {
     echo "network-console-updater: $*" >&2
     exit 1
@@ -12,6 +10,4 @@ fail() {
 if [ "$1" = install ]; then
     [ -r /var/lib/uosserver/server.conf ] ||
         fail "UniFi OS Server is not installed. This package only updates an existing installation."
-    [ -n "$(run-parts --test "$hooks_directory" 2>/dev/null)" ] ||
-        fail "first put an executable backup script into $hooks_directory (no dot in its name; 'exit 0' if you want no backup)"
 fi

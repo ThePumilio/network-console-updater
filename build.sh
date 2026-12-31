@@ -26,7 +26,6 @@ root=$staging/root
 install -D -m 0755 "$source_directory/src/update" "$root/usr/lib/network-console-updater/update"
 install -D -m 0644 "$release_file" "$root/usr/share/network-console-updater/release"
 install -D -m 0644 "$source_directory/LICENSE" "$root/usr/share/doc/network-console-updater/copyright"
-install -d -m 0755 "$root/etc/network-console-updater/pre-update.d"
 for script in preinst postinst prerm postrm; do
     install -D -m 0755 "$source_directory/debian/$script" "$root/DEBIAN/$script"
 done

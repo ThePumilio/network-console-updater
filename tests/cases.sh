@@ -5,7 +5,6 @@ set -eu
 package=network-console-updater
 update=/usr/lib/$package/update
 conf=/var/lib/uosserver/server.conf
-hooks=/etc/$package/pre-update.d
 marker=/var/lib/$package/update-started
 deb=/artifacts/${package}_6.0.27-1_all.deb
 export DEBIAN_FRONTEND=noninteractive
@@ -43,13 +42,6 @@ console_is() { # version recorded_image running_image
 }
 old_console() { console_is 6.0.24 aaaaaaaaaaaa aaaaaaaaaaaa; }
 
-# shellcheck disable=SC2016  # the hook expands these itself
-add_hook() {
-    mkdir -p "$hooks"
-    printf '#!/bin/sh\necho "$INSTALLED_VERSION $TARGET_VERSION" >>/fake/hook_runs\n' >"$hooks/backup"
-    chmod 0755 "$hooks/backup"
-}
-
 reset() {
     touch /fake/installer_may_finish
     [ ! -e /fake/vendor_pid ] || kill "$(cat /fake/vendor_pid)" 2>/dev/null || true
@@ -64,8 +56,8 @@ reset() {
     systemctl reset-failed network-console-update 2>/dev/null || true
     systemctl stop test-apt 2>/dev/null || true
     dpkg --purge $package aaa-bystander zzz-bystander >/dev/null 2>&1 || true
-    rm -rf "/etc/${package:?}" "/var/lib/$package" "/var/cache/$package"
-    rm -f /fake/installer_starts /fake/installer_may_finish /fake/hook_runs /fake/requests
+    rm -rf "/var/lib/${package:?}" "/var/cache/$package"
+    rm -f /fake/installer_starts /fake/installer_may_finish /fake/during_download /fake/requests
     cp /artifacts/installer-* /fake/www/
     echo 204 >/fake/ping_status
     echo "127.0.0.1 fw-download.ubnt.com" >/tmp/hosts
@@ -73,7 +65,6 @@ reset() {
     cat /tmp/hosts >/etc/hosts
     old_console
     mode success
-    add_hook
 }
 
 # A console that already runs the packaged version, with the package installed.
@@ -87,7 +78,6 @@ case_success() {
     assert_state $package ii
     assert_starts 1
     if [ -e $marker ] || [ -e /var/cache/$package/installer ]; then die "marker or download left behind"; fi
-    [ "$(cat /fake/hook_runs)" = "6.0.24 6.0.27" ] || die "hook did not see both versions"
 }
 
 expect_refusal_then_recovery() { # description_of_output repair_command
@@ -122,12 +112,6 @@ case_no_network() {
 case_full_disk() {
     mount -t tmpfs -o size=1m tmpfs /home/uosserver
     expect_refusal_then_recovery "not enough free space" "umount /home/uosserver"
-}
-
-case_failing_hook() {
-    printf '#!/bin/sh\nexit 1\n' >"$hooks/veto"
-    chmod 0755 "$hooks/veto"
-    expect_refusal_then_recovery "pre-update script failed" "rm $hooks/veto"
 }
 
 case_unhealthy_before() {
@@ -165,28 +149,17 @@ failing_installer() { # mode
 }
 
 case_installer_error() { failing_installer error; }
-# The packaged version is installed, so only the backup and a repair help.
-broken_after_update() { # mode
-    failing_installer "$1"
-    output_has backup
-}
-case_dead_console() { broken_after_update dead-console; }
-case_no_container_left() { broken_after_update no-container; }
+case_dead_console() { failing_installer dead-console; }
+case_no_container_left() { failing_installer no-container; }
 
-# The recorded versions are new, but the previous container still runs. The repair is explicit
-# and runs the pre-update scripts first.
+# The recorded versions are new, but the previous container still runs. The repair is explicit.
 case_old_container() {
     failing_installer old-container
     run 1 $update check
     mode success
-    add_step veto 'exit 1'
-    run 1 $update --repair
-    assert_starts 1
-    rm "$hooks/veto" /fake/hook_runs
     run 0 $update --repair
     assert_starts 2
     tail -n 1 /fake/installer_starts | grep -q -- --force-install || die "no --force-install"
-    [ -s /fake/hook_runs ] || die "repair skipped the pre-update scripts"
     run 0 dpkg --configure -a
     assert_state $package ii
     assert_starts 2
@@ -264,10 +237,6 @@ case_first_installation_refused() {
     rm $conf
     run 100 apt_install "$deb"
     output_has "is not installed"
-    old_console
-    mv "$hooks/backup" "$hooks/backup.sh"
-    run 100 apt_install "$deb"
-    output_has "executable backup script"
     case $(dpkg-query -W -f='${db:Status-Abbrev}' $package 2>/dev/null || true) in
         "" | ?n*) ;;
         *) die "package was installed" ;;
@@ -286,35 +255,27 @@ case_remove_and_purge() {
     [ "$before" = "$(find /var/lib/uosserver /home/uosserver -type f -exec sha256sum {} + | sort)" ] ||
         die "UniFi files changed"
     if [ -e /var/lib/$package ] || [ -e /var/cache/$package ]; then die "own directories left"; fi
-    [ -x "$hooks/backup" ] || die "the administrator's script was deleted"
     systemctl is-active --quiet uosserver || die "UniFi was stopped"
 }
 
-# add_step NAME SHELL_LINE...: one more pre-update script, run after the backup.
-add_step() {
-    printf '%s\n' '#!/bin/bash' "${@:2}" >"$hooks/$1"
-    chmod 0755 "$hooks/$1"
-}
-
-hook_processes() { grep -la 'sleep.[6]00' /proc/[0-9]*/cmdline 2>/dev/null | wc -l; }
-
-# shellcheck disable=SC2016  # the pre-update script expands these itself
+# shellcheck disable=SC2016  # the script in the fake download host expands these itself
 start_vendor_installer='(exec -a /tmp/next-uos-installer /usr/bin/sleep 60) >/dev/null 2>&1 & echo $! >/fake/vendor_pid'
 newer_console='printf "APP_VERSION=6.1.0\nCONTAINER_VERSION=cccccccccccc\n" >/var/lib/uosserver/server.conf
 echo cccccccccccc >/fake/running_image'
 
-case_vendor_installer_starts_during_hook() {
-    add_step vendor "$start_vendor_installer"
+case_vendor_installer_starts_during_download() {
+    echo "$start_vendor_installer" >/fake/during_download
     run 100 apt_install "$deb"
     output_has "own installer is running"
     assert_starts 0
 }
 
-case_version_changes_during_hook() {
-    add_step vendor "$newer_console"
+case_version_changes_during_download() {
+    echo "$newer_console" >/fake/during_download
     run 100 apt_install "$deb"
     output_has "changed from 6.0.24 to 6.1.0"
     assert_starts 0
+    rm /var/cache/$package/installer
     console_is 6.0.27 bbbbbbbbbbbb aaaaaaaaaaaa
     run 1 $update --repair
     output_has "changed from 6.0.27 to 6.1.0"
@@ -328,30 +289,6 @@ case_repair_while_apt_updates() {
     touch /fake/installer_may_finish
     wait "$apt_runner" || die "the apt run failed"
     assert_starts 1
-}
-
-case_hook_without_input() {
-    # shellcheck disable=SC2016  # the pre-update script expands this itself
-    add_step stdin '[ "$(readlink /proc/self/fd/0)" = /dev/null ]'
-    run 0 apt_install "$deb" < <(/usr/bin/sleep 20)
-}
-
-case_hanging_hook() {
-    add_step hang 'exec /usr/bin/sleep 600'
-    run 100 /usr/bin/timeout 90 apt-get install -y "$deb"
-    output_has "timed out"
-    assert_starts 0
-    [ "$(hook_processes)" = 0 ] || die "the script is still running"
-    $update >/tmp/last-output 2>&1 &
-    local update_pid=$!
-    for _ in $(seq 100); do
-        [ "$(hook_processes)" = 0 ] || break
-        /usr/bin/sleep 0.1
-    done
-    kill -TERM "$update_pid"
-    wait "$update_pid" || true
-    /usr/bin/sleep 0.5
-    [ "$(hook_processes)" = 0 ] || die "the script outlived the interrupted update"
 }
 
 case_hanging_podman() {
@@ -372,19 +309,11 @@ case_console_ready_late() {
     for console in "6.0.24 aaaaaaaaaaaa" "6.0.27 bbbbbbbbbbbb"; do
         read -r version image <<<"$console"
         dpkg --purge $package >/dev/null 2>&1
-        add_hook
         console_is "$version" "$image" "$image"
         echo 3 >/fake/unanswered_pings
         run 0 apt_install "$deb"
     done
     assert_starts 1
-    # A backup script that restarts the console.
-    dpkg --purge $package >/dev/null 2>&1
-    old_console
-    add_hook
-    add_step restart 'echo 3 >/fake/unanswered_pings'
-    run 0 apt_install "$deb"
-    assert_starts 2
 }
 
 case_service_inactive() {
