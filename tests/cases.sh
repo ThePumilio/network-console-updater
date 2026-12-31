@@ -105,8 +105,10 @@ expect_refusal_then_recovery() { # description_of_output repair_command
 }
 
 case_wrong_checksum() {
-    sed -i 's/^# amd64/# AMD64/' /fake/www/installer-6.0.27-amd64
-    expect_refusal_then_recovery "SHA-256 of the download is wrong" "cp /artifacts/installer-6.0.27-amd64 /fake/www/"
+    local installer
+    installer=installer-6.0.27-$(dpkg --print-architecture)
+    sed -i '$s/^#/=/' "/fake/www/$installer"
+    expect_refusal_then_recovery "SHA-256 of the download is wrong" "cp /artifacts/$installer /fake/www/"
     [ ! -e /var/cache/$package/installer ] || die "download left behind"
 }
 
